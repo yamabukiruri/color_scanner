@@ -1,0 +1,625 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import ScannerStage from './scanner-stage.jsx'
+import CollectedMeters from './collected-meters.jsx'
+import PalettePanel from './palette-panel.jsx'
+import { clusterColors } from './color-clustering.js'
+
+// 無彩色（色相を持たない）カテゴリ
+const NEUTRAL_KEYS = new Set(['white', 'gray', 'black'])
+
+// 「集めた色」メーターに出ている色ブロックを集めて、色相順に並べた帯データを作る。
+// 生ピクセルではなく、メーターに実在する色（11分類の平均色）だけを使う。
+function buildSpectrumFromMeters(meters) {
+  const colored = []
+  const neutral = []
+  for (const meter of meters) {
+    for (const segment of meter.segments) {
+      if (NEUTRAL_KEYS.has(segment.key)) {
+        neutral.push(segment)
+      } else {
+        colored.push(segment)
+      }
+    }
+  }
+  // 有彩色は色相順、無彩色は明るい順で末尾にまとめる
+  colored.sort((first, second) => first.hue - second.hue)
+  neutral.sort((first, second) => second.lightness - first.lightness)
+  return colored.concat(neutral).map((segment) => ({
+    color: segment.color,
+    weight: segment.widthPercent,
+  }))
+}
+
+// 1画像あたりのスキャン時間（標準: 約4秒）
+const SCAN_DURATION_MS = 4000
+// パレットの1色を見せる尺（じっくり: 約2秒）
+const COLOR_REVEAL_MS = 2000
+// 表示画像の最大サイズ（16:9フレーム内に収まる大きさ）
+const DISPLAY_MAX_WIDTH = 620
+const DISPLAY_MAX_HEIGHT = 380
+// 一括登録できる最大枚数
+const MAX_IMAGES = 50
+// 抽出色数の選択範囲
+const MIN_PALETTE_SIZE = 3
+const MAX_PALETTE_SIZE = 10
+
+// 1つのファイルを読み込み、表示寸法込みの画像情報に変換する
+function loadImageFromFile(file) {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file)
+    const element = new Image()
+    element.onload = () => {
+      const displayScale = Math.min(
+        DISPLAY_MAX_WIDTH / element.naturalWidth,
+        DISPLAY_MAX_HEIGHT / element.naturalHeight,
+        1,
+      )
+      resolve({
+        url: objectUrl,
+        element,
+        displayWidth: Math.round(element.naturalWidth * displayScale),
+        displayHeight: Math.round(element.naturalHeight * displayScale),
+      })
+    }
+    element.src = objectUrl
+  })
+}
+
+export default function ColorScanner() {
+  // idle | ready | scanning | clustering | done
+  const [phase, setPhase] = useState('idle')
+  const [images, setImages] = useState([])
+  const [currentIndex, setCurrentIndex] = useState(0)
+  const [scanId, setScanId] = useState(0)
+  const [collectedMeters, setCollectedMeters] = useState([])
+  const [fullPalette, setFullPalette] = useState([])
+  const [spectrum, setSpectrum] = useState([])
+  const [revealedCount, setRevealedCount] = useState(0)
+  const [paletteSize, setPaletteSize] = useState(5)
+  const [isDragging, setIsDragging] = useState(false)
+  const [isCleanMode, setIsCleanMode] = useState(false)
+
+  const fileInputRef = useRef(null)
+  const imagesRef = useRef([])
+  const currentIndexRef = useRef(0)
+  const collectedRef = useRef([])
+  const sampleLabRef = useRef([])
+  const paletteSizeRef = useRef(5)
+  const advanceTimerRef = useRef(0)
+  const revealTimerRef = useRef(0)
+
+  paletteSizeRef.current = paletteSize
+  imagesRef.current = images
+  currentIndexRef.current = currentIndex
+
+  // タイマーと前の画像URLを後始末する
+  const clearTimers = useCallback(() => {
+    window.clearTimeout(advanceTimerRef.current)
+    window.clearTimeout(revealTimerRef.current)
+  }, [])
+
+  // ファイル選択／ドロップで複数画像を読み込む
+  const handleFiles = useCallback(async (fileList) => {
+    const files = Array.from(fileList)
+      .filter((file) => file.type.startsWith('image/'))
+      .slice(0, MAX_IMAGES)
+    if (files.length === 0) return
+
+    clearTimers()
+    // 前の画像のオブジェクトURLを解放する
+    imagesRef.current.forEach((image) => URL.revokeObjectURL(image.url))
+
+    const loadedImages = await Promise.all(files.map(loadImageFromFile))
+
+    collectedRef.current = []
+    sampleLabRef.current = []
+    currentIndexRef.current = 0
+
+    setImages(loadedImages)
+    setCollectedMeters([])
+    setFullPalette([])
+    setSpectrum([])
+    setRevealedCount(0)
+    setCurrentIndex(0)
+    setScanId(0)
+    setPhase('ready')
+  }, [clearTimers])
+
+  const handleInputChange = useCallback((event) => {
+    handleFiles(event.target.files)
+    event.target.value = ''
+  }, [handleFiles])
+
+  const handleDrop = useCallback((event) => {
+    event.preventDefault()
+    setIsDragging(false)
+    handleFiles(event.dataTransfer.files)
+  }, [handleFiles])
+
+  // 全画像のスキャンが終わったらk-meansでパレットを生成し、1色ずつ確定する
+  const startClustering = useCallback(() => {
+    setPhase('clustering')
+    // 整理前の帯は「集めた色」に出ている色だけで作る
+    setSpectrum(buildSpectrumFromMeters(collectedRef.current))
+    const palette = clusterColors(sampleLabRef.current, paletteSizeRef.current)
+    setFullPalette(palette)
+    setRevealedCount(0)
+
+    let revealed = 0
+    const revealNext = () => {
+      revealed += 1
+      setRevealedCount(revealed)
+      if (revealed < palette.length) {
+        revealTimerRef.current = window.setTimeout(revealNext, COLOR_REVEAL_MS)
+      } else {
+        setPhase('done')
+      }
+    }
+    revealTimerRef.current = window.setTimeout(revealNext, COLOR_REVEAL_MS)
+  }, [])
+
+  // 1枚のスキャンが完了したときに呼ばれる
+  const handleStageComplete = useCallback((result) => {
+    // この画像のメーターを「集めた色」に積み上げる（サムネイル付き）
+    const currentImage = imagesRef.current[currentIndexRef.current]
+    collectedRef.current = [
+      ...collectedRef.current,
+      { segments: result.meterSegments, thumbUrl: currentImage?.url },
+    ]
+    setCollectedMeters(collectedRef.current)
+    // k-means用のサンプルを蓄積する
+    sampleLabRef.current = sampleLabRef.current.concat(result.sampleLab)
+
+    // 追加した色をしばらく見せてから次の画像へ進む
+    advanceTimerRef.current = window.setTimeout(() => {
+      const nextIndex = currentIndexRef.current + 1
+      if (nextIndex < imagesRef.current.length) {
+        currentIndexRef.current = nextIndex
+        setCurrentIndex(nextIndex)
+        setScanId((id) => id + 1)
+      } else {
+        startClustering()
+      }
+    }, COLOR_REVEAL_MS)
+  }, [startClustering])
+
+  // スキャン開始（最初から）
+  const startScan = useCallback(() => {
+    if (images.length === 0) return
+    clearTimers()
+    collectedRef.current = []
+    sampleLabRef.current = []
+    currentIndexRef.current = 0
+
+    setCollectedMeters([])
+    setFullPalette([])
+    setSpectrum([])
+    setRevealedCount(0)
+    setCurrentIndex(0)
+    setPhase('scanning')
+    setScanId((id) => id + 1)
+  }, [images.length, clearTimers])
+
+  // アンマウント時にタイマーを止める
+  useEffect(() => {
+    return () => clearTimers()
+  }, [clearTimers])
+
+  // キーボードショートカット
+  useEffect(() => {
+    const handleKeyDown = (event) => {
+      if (event.key === 'c' || event.key === 'C') {
+        setIsCleanMode((previous) => !previous)
+        return
+      }
+      if (event.key === ' ' && (phase === 'ready' || phase === 'done')) {
+        event.preventDefault()
+        startScan()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [phase, startScan])
+
+  const currentImage = images[currentIndex]
+  const processedCount = collectedMeters.length
+  const overallProgress = images.length > 0 ? (processedCount / images.length) * 100 : 0
+  const revealedPalette = fullPalette.slice(0, revealedCount)
+  // スキャン完了後（クラスタリング・結果表示）は結果スライドへ遷移する
+  const showResults = phase === 'clustering' || phase === 'done'
+
+  const openFileDialog = () => fileInputRef.current?.click()
+
+  return (
+    <div style={styles.page}>
+      {!isCleanMode && (
+        <div style={styles.header}>
+          <h1 style={styles.title}>色スキャナー</h1>
+          <p style={styles.subtitle}>
+            画像を入れてスキャンし、色を集めてテーマパレットを作ります
+          </p>
+        </div>
+      )}
+
+      {phase === 'idle' ? (
+        <button
+          type="button"
+          onClick={openFileDialog}
+          onDragOver={(event) => {
+            event.preventDefault()
+            setIsDragging(true)
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={handleDrop}
+          style={{
+            ...styles.dropZone,
+            ...(isDragging ? styles.dropZoneActive : null),
+          }}
+        >
+          <span style={styles.dropIcon}>＋</span>
+          <span style={styles.dropText}>
+            クリックまたはドラッグ＆ドロップで画像を選択（複数可・最大{MAX_IMAGES}枚）
+          </span>
+        </button>
+      ) : (
+        <div style={styles.frame}>
+          {/* スライドA: スキャン中（画像読み取り＋集めた色） */}
+          <div
+            style={{
+              ...styles.slide,
+              ...(showResults ? styles.slideHiddenLeft : styles.slideActive),
+            }}
+          >
+            <div style={styles.scanSlide}>
+              <div style={{ ...styles.stageWrap, width: currentImage?.displayWidth || DISPLAY_MAX_WIDTH }}>
+                {currentImage && (
+                  <ScannerStage
+                    imageElement={currentImage.element}
+                    imageUrl={currentImage.url}
+                    displaySize={{
+                      width: currentImage.displayWidth,
+                      height: currentImage.displayHeight,
+                    }}
+                    scanId={scanId}
+                    scanDurationMs={SCAN_DURATION_MS}
+                    onComplete={handleStageComplete}
+                  />
+                )}
+
+                {images.length > 1 && (
+                  <div style={styles.progressRow}>
+                    <span style={styles.progressLabel}>
+                      {phase === 'scanning'
+                        ? `処理中: ${Math.min(processedCount + 1, images.length)}/${images.length}枚`
+                        : `${processedCount}/${images.length}枚`}
+                    </span>
+                    <div style={styles.progressTrack}>
+                      <div style={{ ...styles.progressFill, width: `${overallProgress}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {images.length > 1 && (
+                  <div style={styles.thumbnailRow}>
+                    {images.map((image, index) => (
+                      <div
+                        key={image.url}
+                        style={{
+                          ...styles.thumbnail,
+                          backgroundImage: `url(${image.url})`,
+                          ...(index === currentIndex && phase === 'scanning'
+                            ? styles.thumbnailActive
+                            : null),
+                          opacity: index < processedCount ? 1 : index === currentIndex ? 1 : 0.4,
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <CollectedMeters
+                imageCount={images.length}
+                processedCount={processedCount}
+                collectedMeters={collectedMeters}
+              />
+            </div>
+          </div>
+
+          {/* スライドB: 結果（集めた全色＋テーマパレット） */}
+          <div
+            style={{
+              ...styles.slide,
+              ...(showResults ? styles.slideActive : styles.slideHiddenRight),
+            }}
+          >
+            <div style={styles.resultSlide}>
+              <PalettePanel
+                spectrum={spectrum}
+                isClustering={phase === 'clustering'}
+                revealedPalette={revealedPalette}
+                paletteSize={paletteSize}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 操作エリア（クリーン表示モードでは隠す） */}
+      {!isCleanMode && phase !== 'idle' && (
+        <div style={styles.actions}>
+          {phase === 'ready' && (
+            <>
+              <div style={styles.sizeControl}>
+                <span style={styles.sizeLabel}>抽出色数</span>
+                <input
+                  type="range"
+                  min={MIN_PALETTE_SIZE}
+                  max={MAX_PALETTE_SIZE}
+                  value={paletteSize}
+                  onChange={(event) => setPaletteSize(Number(event.target.value))}
+                />
+                <span style={styles.sizeValue}>{paletteSize}色</span>
+              </div>
+              <button type="button" onClick={startScan} style={styles.primaryButton}>
+                スキャン開始
+              </button>
+            </>
+          )}
+          {phase === 'scanning' && <span style={styles.scanningText}>スキャン中…</span>}
+          {phase === 'clustering' && (
+            <span style={styles.scanningText}>パレットを生成中…</span>
+          )}
+          {phase === 'done' && (
+            <>
+              <button type="button" onClick={startScan} style={styles.primaryButton}>
+                もう一度
+              </button>
+              <button type="button" onClick={openFileDialog} style={styles.secondaryButton}>
+                別の画像を選ぶ
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {!isCleanMode && (
+        <button
+          type="button"
+          onClick={() => setIsCleanMode(true)}
+          style={styles.cleanToggle}
+          title="説明やボタンを隠して録画向けの表示にします（Cキー）"
+        >
+          クリーン表示 (C)
+        </button>
+      )}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handleInputChange}
+        style={{ display: 'none' }}
+      />
+    </div>
+  )
+}
+
+const styles = {
+  page: {
+    position: 'relative',
+    minHeight: '100vh',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    gap: 24,
+    padding: '32px 32px 80px',
+  },
+  header: {
+    textAlign: 'center',
+  },
+  title: {
+    margin: 0,
+    fontSize: 28,
+    fontWeight: 700,
+    letterSpacing: '0.02em',
+  },
+  subtitle: {
+    margin: '8px 0 0',
+    fontSize: 14,
+    color: 'var(--color-text-secondary)',
+  },
+  frame: {
+    // YouTube長尺と同じ16:9のフレーム。録画はこの枠を撮る想定。
+    position: 'relative',
+    width: '100%',
+    maxWidth: 1280,
+    aspectRatio: '16 / 9',
+    borderRadius: 24,
+    overflow: 'hidden',
+    background: 'var(--color-surface)',
+    boxShadow: '0 12px 40px var(--color-shadow)',
+  },
+  slide: {
+    // 各スライドはフレーム全面に重ね、遷移はopacityとスライドで行う
+    position: 'absolute',
+    inset: 0,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 40,
+    transition: 'opacity 0.6s ease, transform 0.6s ease',
+  },
+  slideActive: {
+    opacity: 1,
+    transform: 'translateX(0)',
+  },
+  slideHiddenLeft: {
+    opacity: 0,
+    transform: 'translateX(-48px)',
+    pointerEvents: 'none',
+  },
+  slideHiddenRight: {
+    opacity: 0,
+    transform: 'translateX(48px)',
+    pointerEvents: 'none',
+  },
+  scanSlide: {
+    display: 'flex',
+    gap: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '100%',
+  },
+  resultSlide: {
+    display: 'flex',
+    justifyContent: 'center',
+    width: '100%',
+  },
+  stageWrap: {
+    // 画像幅に揃えて、進捗バーやサムネイルが画像とぴったり並ぶようにする
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 16,
+    alignItems: 'center',
+  },
+  dropZone: {
+    width: DISPLAY_MAX_WIDTH,
+    height: DISPLAY_MAX_HEIGHT,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    border: '2px dashed var(--color-border)',
+    borderRadius: 20,
+    background: 'var(--color-surface)',
+    color: 'var(--color-text-secondary)',
+    cursor: 'pointer',
+    transition: 'border-color 0.2s, background 0.2s, transform 0.2s',
+    font: 'inherit',
+    boxShadow: '0 12px 40px var(--color-shadow)',
+    padding: 24,
+    textAlign: 'center',
+  },
+  dropZoneActive: {
+    borderColor: 'var(--color-accent)',
+    transform: 'scale(1.01)',
+  },
+  dropIcon: {
+    fontSize: 40,
+    lineHeight: 1,
+    color: 'var(--color-accent)',
+  },
+  dropText: {
+    fontSize: 14,
+  },
+  progressRow: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+  },
+  progressLabel: {
+    fontSize: 13,
+    fontWeight: 600,
+    color: 'var(--color-text)',
+    whiteSpace: 'nowrap',
+  },
+  progressTrack: {
+    flex: 1,
+    height: 6,
+    borderRadius: 999,
+    background: 'var(--color-background-secondary)',
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    background: 'var(--color-accent)',
+    transition: 'width 0.3s ease-out',
+  },
+  thumbnailRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: 6,
+    justifyContent: 'center',
+    width: '100%',
+  },
+  thumbnail: {
+    width: 34,
+    height: 34,
+    borderRadius: 8,
+    backgroundSize: 'cover',
+    backgroundPosition: 'center',
+    transition: 'opacity 0.3s, outline 0.2s',
+  },
+  thumbnailActive: {
+    outline: '2px solid var(--color-accent)',
+    outlineOffset: 2,
+  },
+  actions: {
+    minHeight: 44,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 16,
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+  },
+  sizeControl: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+  },
+  sizeLabel: {
+    fontSize: 13,
+    color: 'var(--color-text-secondary)',
+  },
+  sizeValue: {
+    fontSize: 13,
+    fontWeight: 600,
+    minWidth: 32,
+  },
+  primaryButton: {
+    padding: '12px 32px',
+    fontSize: 15,
+    fontWeight: 600,
+    color: '#ffffff',
+    background: 'var(--color-accent)',
+    border: 'none',
+    borderRadius: 999,
+    cursor: 'pointer',
+    boxShadow: '0 6px 20px var(--color-shadow)',
+    font: 'inherit',
+  },
+  secondaryButton: {
+    padding: '12px 28px',
+    fontSize: 15,
+    fontWeight: 600,
+    color: 'var(--color-text)',
+    background: 'var(--color-background-secondary)',
+    border: 'none',
+    borderRadius: 999,
+    cursor: 'pointer',
+    font: 'inherit',
+  },
+  scanningText: {
+    fontSize: 15,
+    color: 'var(--color-text-secondary)',
+  },
+  cleanToggle: {
+    position: 'fixed',
+    right: 16,
+    bottom: 16,
+    padding: '6px 14px',
+    fontSize: 12,
+    color: 'var(--color-text-secondary)',
+    background: 'var(--color-background-secondary)',
+    border: '1px solid var(--color-border)',
+    borderRadius: 999,
+    cursor: 'pointer',
+    opacity: 0.7,
+    font: 'inherit',
+  },
+}
