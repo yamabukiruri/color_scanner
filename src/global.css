@@ -1,26 +1,15 @@
-/* ライト/ダークモード対応のCSS変数 */
+/* 透明感のあるパステル＆ガラスのテーマ（かわいい世界観） */
 :root {
-  --color-background: #f4f4f6;
-  --color-background-secondary: #e7e7ec;
-  --color-surface: #ffffff;
-  --color-text: #2a2a2e;
-  --color-text-secondary: #6b6b73;
-  --color-border: #d8d8df;
-  --color-shadow: rgba(0, 0, 0, 0.08);
-  --color-accent: #7f77dd;
-}
+  /* ガラス調のサーフェス（半透明） */
+  --color-surface: rgba(255, 255, 255, 0.55);
+  --color-background-secondary: rgba(255, 255, 255, 0.4);
+  --glass-border: rgba(255, 255, 255, 0.7);
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --color-background: #1b1b1f;
-    --color-background-secondary: #2a2a30;
-    --color-surface: #232328;
-    --color-text: #ececf0;
-    --color-text-secondary: #9a9aa4;
-    --color-border: #38383f;
-    --color-shadow: rgba(0, 0, 0, 0.4);
-    --color-accent: #9b94e8;
-  }
+  --color-text: #4a6573;
+  --color-text-secondary: #93acb9;
+  --color-border: rgba(110, 165, 200, 0.45);
+  --color-shadow: rgba(80, 140, 180, 0.18);
+  --color-accent: #5fc2dd;
 }
 
 * {
@@ -31,8 +20,10 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--color-background);
   color: var(--color-text);
+  /* やわらかな水色パステルのグラデーション背景 */
+  background: linear-gradient(155deg, #d9f2fb 0%, #e6eefc 50%, #e9faf6 100%);
+  background-attachment: fixed;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans",
     "Hiragino Kaku Gothic ProN", "Noto Sans JP", Meiryo, sans-serif;
 }

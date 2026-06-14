@@ -3,7 +3,7 @@ export default function CollectedMeters({ imageCount, processedCount, collectedM
   return (
     <div style={styles.wrap}>
       <div style={styles.title}>
-        集めた色
+        collected colors
         {imageCount > 0 && (
           <span style={styles.countBadge}>{processedCount}/{imageCount}</span>
         )}
@@ -35,9 +35,6 @@ export default function CollectedMeters({ imageCount, processedCount, collectedM
             </span>
           </div>
         ))}
-        {collectedMeters.length === 0 && (
-          <span style={styles.placeholder}>スキャンするとここに溜まります</span>
-        )}
       </div>
     </div>
   )
