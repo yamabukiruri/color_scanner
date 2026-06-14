@@ -17,7 +17,8 @@ export default function PalettePanel({ spectrum, isClustering, revealedPalette, 
 
   return (
     <div style={styles.panel}>
-      {/* 整理前: 集めた全色の帯 */}
+      {/* 「集めた全色」の帯は、テーマパレットと同じ画面だとややこしいので一旦非表示にしている。
+          戻したくなったら下のブロックのコメントを外す。
       {spectrum.length > 0 && (
         <div style={styles.section}>
           <div style={styles.sectionTitle}>
@@ -28,26 +29,21 @@ export default function PalettePanel({ spectrum, isClustering, revealedPalette, 
             {spectrum.map((block, index) => (
               <span
                 key={index}
-                style={{
-                  flexGrow: block.weight,
-                  flexBasis: 0,
-                  height: '100%',
-                  backgroundColor: block.color,
-                }}
+                style={{ flexGrow: block.weight, flexBasis: 0, height: '100%', backgroundColor: block.color }}
               />
             ))}
           </div>
         </div>
       )}
+      */}
 
-      {/* 整理後: k-meansのテーマパレット（横並びで1色ずつ確定） */}
+      {/* テーマパレット（縦並びで1色ずつ確定） */}
       <div style={styles.section}>
         <div style={styles.sectionTitle}>
           テーマパレット
-          <span style={styles.subLabel}>k-meansで整理</span>
           {isClustering && <span style={styles.countBadge}>生成中…</span>}
         </div>
-        <div style={styles.paletteRow}>
+        <div style={styles.paletteList}>
           {revealedPalette.map((swatch) => (
             <button
               key={swatch.hex + swatch.size}
@@ -78,18 +74,17 @@ export default function PalettePanel({ spectrum, isClustering, revealedPalette, 
 
 const styles = {
   panel: {
+    // 結果スライドの右3/4
+    flex: '3 1 0',
+    minWidth: 0,
     display: 'flex',
     flexDirection: 'column',
-    gap: 32,
-    width: '100%',
-    maxWidth: 820,
-    alignItems: 'center',
+    gap: 24,
   },
   section: {
     display: 'flex',
     flexDirection: 'column',
-    gap: 14,
-    width: '100%',
+    gap: 18,
     alignItems: 'center',
   },
   sectionTitle: {
@@ -122,11 +117,13 @@ const styles = {
     boxShadow: '0 1px 4px var(--color-shadow)',
     animation: 'popIn 0.5s ease-out',
   },
-  paletteRow: {
+  paletteList: {
+    // 色を横並び。カラーコードは各色の下。
     display: 'flex',
-    gap: 20,
     flexWrap: 'wrap',
+    gap: 28,
     justifyContent: 'center',
+    alignItems: 'flex-start',
   },
   swatchButton: {
     display: 'flex',
@@ -141,14 +138,14 @@ const styles = {
     animation: 'popIn 0.5s ease-out',
   },
   swatch: {
-    width: 84,
-    height: 84,
+    width: 92,
+    height: 92,
     borderRadius: 999,
     boxShadow: '0 4px 14px var(--color-shadow)',
   },
   hex: {
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-    fontSize: 15,
+    fontSize: 16,
     letterSpacing: '0.02em',
     color: 'var(--color-text)',
   },
@@ -158,8 +155,8 @@ const styles = {
     color: 'var(--color-accent)',
   },
   emptySlot: {
-    width: 84,
-    height: 84,
+    width: 92,
+    height: 92,
     borderRadius: 999,
     border: '2px dashed var(--color-border)',
   },

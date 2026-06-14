@@ -32,8 +32,10 @@ function buildSpectrumFromMeters(meters) {
 
 // 1画像あたりのスキャン時間（標準: 約4秒）
 const SCAN_DURATION_MS = 4000
-// パレットの1色を見せる尺（じっくり: 約2秒）
+// 画像を1枚スキャンしたあと、集めた色を見せてから次へ進むまでの間
 const COLOR_REVEAL_MS = 2000
+// テーマパレットを1色ずつ確定する間隔
+const PALETTE_REVEAL_MS = 500
 // 表示画像の最大サイズ（16:9フレーム内に収まる大きさ）
 const DISPLAY_MAX_WIDTH = 620
 const DISPLAY_MAX_HEIGHT = 380
@@ -150,12 +152,12 @@ export default function ColorScanner() {
       revealed += 1
       setRevealedCount(revealed)
       if (revealed < palette.length) {
-        revealTimerRef.current = window.setTimeout(revealNext, COLOR_REVEAL_MS)
+        revealTimerRef.current = window.setTimeout(revealNext, PALETTE_REVEAL_MS)
       } else {
         setPhase('done')
       }
     }
-    revealTimerRef.current = window.setTimeout(revealNext, COLOR_REVEAL_MS)
+    revealTimerRef.current = window.setTimeout(revealNext, PALETTE_REVEAL_MS)
   }, [])
 
   // 1枚のスキャンが完了したときに呼ばれる
@@ -285,37 +287,6 @@ export default function ColorScanner() {
                     onComplete={handleStageComplete}
                   />
                 )}
-
-                {images.length > 1 && (
-                  <div style={styles.progressRow}>
-                    <span style={styles.progressLabel}>
-                      {phase === 'scanning'
-                        ? `処理中: ${Math.min(processedCount + 1, images.length)}/${images.length}枚`
-                        : `${processedCount}/${images.length}枚`}
-                    </span>
-                    <div style={styles.progressTrack}>
-                      <div style={{ ...styles.progressFill, width: `${overallProgress}%` }} />
-                    </div>
-                  </div>
-                )}
-
-                {images.length > 1 && (
-                  <div style={styles.thumbnailRow}>
-                    {images.map((image, index) => (
-                      <div
-                        key={image.url}
-                        style={{
-                          ...styles.thumbnail,
-                          backgroundImage: `url(${image.url})`,
-                          ...(index === currentIndex && phase === 'scanning'
-                            ? styles.thumbnailActive
-                            : null),
-                          opacity: index < processedCount ? 1 : index === currentIndex ? 1 : 0.4,
-                        }}
-                      />
-                    ))}
-                  </div>
-                )}
               </div>
 
               <CollectedMeters
@@ -326,7 +297,7 @@ export default function ColorScanner() {
             </div>
           </div>
 
-          {/* スライドB: 結果（集めた全色＋テーマパレット） */}
+          {/* スライドB: 結果（左に全画像・右にテーマパレット） */}
           <div
             style={{
               ...styles.slide,
@@ -334,6 +305,17 @@ export default function ColorScanner() {
             }}
           >
             <div style={styles.resultSlide}>
+              {/* 左: スキャンした全画像 */}
+              <div style={styles.allImagesGrid}>
+                {images.map((image) => (
+                  <div
+                    key={image.url}
+                    style={{ ...styles.resultThumb, backgroundImage: `url(${image.url})` }}
+                  />
+                ))}
+              </div>
+
+              {/* 右: テーマパレット */}
               <PalettePanel
                 spectrum={spectrum}
                 isClustering={phase === 'clustering'}
@@ -341,6 +323,37 @@ export default function ColorScanner() {
                 paletteSize={paletteSize}
               />
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* 進捗・サムネイル一覧は frame の外（動画に映さない運用） */}
+      {phase !== 'idle' && !showResults && images.length > 1 && (
+        <div style={styles.monitor}>
+          <div style={styles.progressRow}>
+            <span style={styles.progressLabel}>
+              {phase === 'scanning'
+                ? `処理中: ${Math.min(processedCount + 1, images.length)}/${images.length}枚`
+                : `${processedCount}/${images.length}枚`}
+            </span>
+            <div style={styles.progressTrack}>
+              <div style={{ ...styles.progressFill, width: `${overallProgress}%` }} />
+            </div>
+          </div>
+          <div style={styles.thumbnailRow}>
+            {images.map((image, index) => (
+              <div
+                key={image.url}
+                style={{
+                  ...styles.thumbnail,
+                  backgroundImage: `url(${image.url})`,
+                  ...(index === currentIndex && phase === 'scanning'
+                    ? styles.thumbnailActive
+                    : null),
+                  opacity: index < processedCount ? 1 : index === currentIndex ? 1 : 0.4,
+                }}
+              />
+            ))}
           </div>
         </div>
       )}
@@ -475,8 +488,28 @@ const styles = {
   },
   resultSlide: {
     display: 'flex',
+    gap: 40,
+    alignItems: 'center',
     justifyContent: 'center',
     width: '100%',
+    height: '100%',
+  },
+  allImagesGrid: {
+    // 左1/4: スキャンした全画像をグリッドで並べる
+    flex: '1 1 0',
+    minWidth: 0,
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fill, minmax(64px, 1fr))',
+    gap: 6,
+    alignContent: 'center',
+    maxHeight: '100%',
+  },
+  resultThumb: {
+    aspectRatio: '1 / 1',
+    borderRadius: 10,
+    backgroundSize: 'cover',
+    backgroundPosition: 'center',
+    boxShadow: '0 2px 8px var(--color-shadow)',
   },
   stageWrap: {
     // 画像幅に揃えて、進捗バーやサムネイルが画像とぴったり並ぶようにする
@@ -539,6 +572,14 @@ const styles = {
     height: '100%',
     background: 'var(--color-accent)',
     transition: 'width 0.3s ease-out',
+  },
+  monitor: {
+    // frameの外に置く操作モニター（進捗・サムネイル）。録画には含めない想定。
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+    width: '100%',
+    maxWidth: 1280,
   },
   thumbnailRow: {
     display: 'flex',
