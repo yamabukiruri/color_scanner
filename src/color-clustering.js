@@ -204,16 +204,27 @@ export function clusterColors(points, clusterCount, seed = 20240613) {
     if (!changed) break
   }
 
-  // 各クラスタのサイズ（割合計算用）を数える
+  // 各クラスタのサイズ（割合計算用）と、中心に最も近い実在点（medoid）を求める。
+  // 代表色は中心（平均）ではなく medoid を使うので、必ず写真に存在する色になる。
   const clusterSizes = centroids.map(() => 0)
+  const medoidPoint = centroids.map(() => null)
+  const medoidDistance = centroids.map(() => Infinity)
   for (let pointIndex = 0; pointIndex < points.length; pointIndex += 1) {
-    clusterSizes[assignments[pointIndex]] += 1
+    const clusterIndex = assignments[pointIndex]
+    clusterSizes[clusterIndex] += 1
+    const distance = squaredLabDistance(points[pointIndex], centroids[clusterIndex])
+    if (distance < medoidDistance[clusterIndex]) {
+      medoidDistance[clusterIndex] = distance
+      medoidPoint[clusterIndex] = points[pointIndex]
+    }
   }
 
   const palette = centroids.map((centroidLab, centroidIndex) => {
-    const rgb = labToRgb(centroidLab)
+    // 点が割り当てられていれば medoid、無ければ中心にフォールバック
+    const representativeLab = medoidPoint[centroidIndex] || centroidLab
+    const rgb = labToRgb(representativeLab)
     return {
-      lab: centroidLab,
+      lab: representativeLab,
       rgb,
       hex: rgbToHex(rgb[0], rgb[1], rgb[2]),
       size: clusterSizes[centroidIndex],

@@ -16,12 +16,35 @@ function randomBetween(min, max) {
   return min + Math.random() * (max - min)
 }
 
-// 集計データ（個数とRGBの合計）から平均色のCSS文字列を作る
-function averageColorOf(stat) {
-  if (!stat || stat.count === 0) return 'rgb(0, 0, 0)'
-  const red = Math.round(stat.sumRed / stat.count)
-  const green = Math.round(stat.sumGreen / stat.count)
-  const blue = Math.round(stat.sumBlue / stat.count)
+// RGBを粗いビン（各チャンネル32段階）に量子化したキーを返す。
+// 同系色をまとめて「最も多い実在の色」を数えるために使う。
+function quantizeBinKey(red, green, blue) {
+  return ((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3)
+}
+
+// カテゴリ集計から「最も多いビン（≒最頻の実在色）」のRGBを返す。
+// 平均ではなく実際に多い色を採用するので、写真に存在する色になる。
+function modeColorRgb(stat) {
+  let bestBin = null
+  let bestCount = -1
+  for (const binKey in stat.bins) {
+    const bin = stat.bins[binKey]
+    if (bin.count > bestCount) {
+      bestCount = bin.count
+      bestBin = bin
+    }
+  }
+  if (!bestBin) return [0, 0, 0]
+  return [
+    Math.round(bestBin.sumRed / bestBin.count),
+    Math.round(bestBin.sumGreen / bestBin.count),
+    Math.round(bestBin.sumBlue / bestBin.count),
+  ]
+}
+
+// 最頻色をCSS文字列で返す
+function modeColorOf(stat) {
+  const [red, green, blue] = modeColorRgb(stat)
   return `rgb(${red}, ${green}, ${blue})`
 }
 
@@ -36,7 +59,7 @@ export default function ScannerStage({
   scanDurationMs,
   onComplete,
 }) {
-  // 各色カテゴリの集計（キー → { count, sumRed, sumGreen, sumBlue }）
+  // 表示用の集計（キー → { count, color }）。colorは平均ではなく最頻色（実在色）。
   const [colorStats, setColorStats] = useState({})
 
   const cardRef = useRef(null)
@@ -98,13 +121,21 @@ export default function ScannerStage({
 
         let stat = categories[colorKey]
         if (!stat) {
-          stat = { count: 0, sumRed: 0, sumGreen: 0, sumBlue: 0 }
+          stat = { count: 0, bins: {} }
           categories[colorKey] = stat
         }
         stat.count += 1
-        stat.sumRed += red
-        stat.sumGreen += green
-        stat.sumBlue += blue
+        // 同系色のビンごとに集計しておく（最頻色を出すため）
+        const binKey = quantizeBinKey(red, green, blue)
+        let bin = stat.bins[binKey]
+        if (!bin) {
+          bin = { count: 0, sumRed: 0, sumGreen: 0, sumBlue: 0 }
+          stat.bins[binKey] = bin
+        }
+        bin.count += 1
+        bin.sumRed += red
+        bin.sumGreen += green
+        bin.sumBlue += blue
 
         if (rowIndex % sampleStep === 0) {
           sampleColors.push(`rgb(${red}, ${green}, ${blue})`)
@@ -212,18 +243,27 @@ export default function ScannerStage({
       const column = columnsRef.current[columnIndex]
       if (!column) continue
 
-      // この列のカテゴリ集計（個数＋RGB合計）を全体に反映する
+      // この列のカテゴリ集計（個数＋ビン別の色）を全体に反映する
       for (const colorKey in column.categories) {
         const source = column.categories[colorKey]
         let target = statsRef.current[colorKey]
         if (!target) {
-          target = { count: 0, sumRed: 0, sumGreen: 0, sumBlue: 0 }
+          target = { count: 0, bins: {} }
           statsRef.current[colorKey] = target
         }
         target.count += source.count
-        target.sumRed += source.sumRed
-        target.sumGreen += source.sumGreen
-        target.sumBlue += source.sumBlue
+        for (const binKey in source.bins) {
+          const sourceBin = source.bins[binKey]
+          let targetBin = target.bins[binKey]
+          if (!targetBin) {
+            targetBin = { count: 0, sumRed: 0, sumGreen: 0, sumBlue: 0 }
+            target.bins[binKey] = targetBin
+          }
+          targetBin.count += sourceBin.count
+          targetBin.sumRed += sourceBin.sumRed
+          targetBin.sumGreen += sourceBin.sumGreen
+          targetBin.sumBlue += sourceBin.sumBlue
+        }
       }
       countsChanged = true
 
@@ -249,9 +289,11 @@ export default function ScannerStage({
     }
 
     if (countsChanged) {
+      // 表示用に「個数」と「最頻色」だけを取り出したスナップショットを作る
       const snapshot = {}
       for (const colorKey in statsRef.current) {
-        snapshot[colorKey] = { ...statsRef.current[colorKey] }
+        const stat = statsRef.current[colorKey]
+        snapshot[colorKey] = { count: stat.count, color: modeColorOf(stat) }
       }
       setColorStats(snapshot)
     }
@@ -296,12 +338,11 @@ export default function ScannerStage({
         : COLOR_DEFINITIONS.filter((definition) => stats[definition.key]?.count > 0).map(
             (definition) => {
               const stat = stats[definition.key]
-              const averageRed = Math.round(stat.sumRed / stat.count)
-              const averageGreen = Math.round(stat.sumGreen / stat.count)
-              const averageBlue = Math.round(stat.sumBlue / stat.count)
-              const { hue, lightness } = rgbToHsl(averageRed, averageGreen, averageBlue)
+              // 平均ではなく最頻色（実在する色）を代表色にする
+              const [modeRed, modeGreen, modeBlue] = modeColorRgb(stat)
+              const { hue, lightness } = rgbToHsl(modeRed, modeGreen, modeBlue)
               return {
-                color: `rgb(${averageRed}, ${averageGreen}, ${averageBlue})`,
+                color: `rgb(${modeRed}, ${modeGreen}, ${modeBlue})`,
                 widthPercent: (stat.count / totalCount) * 100,
                 key: definition.key,
                 hue,
@@ -360,7 +401,7 @@ export default function ScannerStage({
               key={definition.key}
               style={{
                 width: `${widthPercent}%`,
-                backgroundColor: averageColorOf(stat),
+                backgroundColor: stat.color,
                 height: '100%',
               }}
             />
