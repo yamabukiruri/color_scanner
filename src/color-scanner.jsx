@@ -4,6 +4,7 @@ import CollectedMeters from './collected-meters.jsx'
 import PalettePanel from './palette-panel.jsx'
 import { clusterColors } from './color-clustering.js'
 import { resumeAudio, setMuted } from './sound.js'
+import { startRecording, stopRecording } from './recorder.js'
 
 // k-meansに渡すサンプル点の上限。画像が増えても処理時間が膨らまないよう間引く。
 const MAX_CLUSTER_SAMPLES = 4000
@@ -49,38 +50,73 @@ function buildSpectrumFromMeters(meters) {
 const SCAN_DURATION_MS = 4000
 // 画像を1枚スキャンしたあと、集めた色を見せてから次へ進むまでの間
 const COLOR_REVEAL_MS = 2000
+// ショート（縦長）はテンポ重視で、次の画像へ進む間を短くする
+const COLOR_REVEAL_MS_PORTRAIT = 1300
 // テーマパレットを1色ずつ確定する間隔
 const PALETTE_REVEAL_MS = 250
 // 表示画像の最大サイズ（16:9フレーム内に収まる大きさ）
 const DISPLAY_MAX_WIDTH = 620
 const DISPLAY_MAX_HEIGHT = 380
+// 読み込み時にこの最長辺まで縮小して保持する（メモリ削減。表示620・処理300には十分）
+const LOAD_MAX_SIZE = 800
 // 一括登録できる最大枚数
 const MAX_IMAGES = 50
 // 抽出色数の選択範囲
 const MIN_PALETTE_SIZE = 3
 const MAX_PALETTE_SIZE = 10
 
-// 1つのファイルを読み込み、表示寸法込みの画像情報に変換する
+// 1つのファイルを読み込み、表示寸法込みの画像情報に変換する。
+// メモリ削減のため、保持する画像は最長辺LOAD_MAX_SIZEまで縮小したものにする
+// （フル解像度の大きな画像を多数抱えるとGCでカクつくため）。
 function loadImageFromFile(file) {
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file)
-    const element = new Image()
-    element.onload = () => {
+    const original = new Image()
+    original.onload = () => {
+      const naturalWidth = original.naturalWidth
+      const naturalHeight = original.naturalHeight
       const displayScale = Math.min(
-        DISPLAY_MAX_WIDTH / element.naturalWidth,
-        DISPLAY_MAX_HEIGHT / element.naturalHeight,
+        DISPLAY_MAX_WIDTH / naturalWidth,
+        DISPLAY_MAX_HEIGHT / naturalHeight,
         1,
       )
-      resolve({
-        url: objectUrl,
-        element,
-        // ファイル名から拡張子を除いた名前（色抽出中に表示する）
-        name: file.name.replace(/\.[^/.]+$/, ''),
-        displayWidth: Math.round(element.naturalWidth * displayScale),
-        displayHeight: Math.round(element.naturalHeight * displayScale),
-      })
+      const name = file.name.replace(/\.[^/.]+$/, '')
+      const displayWidth = Math.round(naturalWidth * displayScale)
+      const displayHeight = Math.round(naturalHeight * displayScale)
+
+      // 縮小後の画像（element + url）で解決する
+      const finalize = (url, element) => {
+        resolve({ url, element, name, displayWidth, displayHeight })
+      }
+
+      const loadScale = Math.min(LOAD_MAX_SIZE / Math.max(naturalWidth, naturalHeight), 1)
+      if (loadScale >= 1) {
+        // すでに十分小さいのでそのまま使う
+        finalize(objectUrl, original)
+        return
+      }
+
+      const smallWidth = Math.max(1, Math.round(naturalWidth * loadScale))
+      const smallHeight = Math.max(1, Math.round(naturalHeight * loadScale))
+      const canvas = document.createElement('canvas')
+      canvas.width = smallWidth
+      canvas.height = smallHeight
+      canvas.getContext('2d').drawImage(original, 0, 0, smallWidth, smallHeight)
+      // 透過を保つためPNGで書き出す
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          finalize(objectUrl, original)
+          return
+        }
+        // 元の大きい画像URLは解放してメモリを空ける
+        URL.revokeObjectURL(objectUrl)
+        const smallUrl = URL.createObjectURL(blob)
+        const smallImage = new Image()
+        smallImage.onload = () => finalize(smallUrl, smallImage)
+        smallImage.src = smallUrl
+      }, 'image/png')
     }
-    element.src = objectUrl
+    original.src = objectUrl
   })
 }
 
@@ -98,17 +134,23 @@ export default function ColorScanner() {
   const [isDragging, setIsDragging] = useState(false)
   const [isCleanMode, setIsCleanMode] = useState(false)
   const [isSoundOn, setIsSoundOn] = useState(true)
+  const [isRecording, setIsRecording] = useState(false)
+  // 画面の向き: landscape（16:9・長尺）/ portrait（9:16・ショート）
+  const [orientation, setOrientation] = useState('landscape')
 
   const fileInputRef = useRef(null)
+  const frameRef = useRef(null)
   const imagesRef = useRef([])
   const currentIndexRef = useRef(0)
   const collectedRef = useRef([])
   const sampleLabRef = useRef([])
   const paletteSizeRef = useRef(10)
+  const orientationRef = useRef('landscape')
   const advanceTimerRef = useRef(0)
   const revealTimerRef = useRef(0)
 
   paletteSizeRef.current = paletteSize
+  orientationRef.current = orientation
   imagesRef.current = images
   currentIndexRef.current = currentIndex
 
@@ -197,7 +239,9 @@ export default function ColorScanner() {
     // k-means用のサンプルを蓄積する
     sampleLabRef.current = sampleLabRef.current.concat(result.sampleLab)
 
-    // 追加した色をしばらく見せてから次の画像へ進む
+    // 追加した色をしばらく見せてから次の画像へ進む（ショートはテンポ重視で短く）
+    const revealPause =
+      orientationRef.current === 'portrait' ? COLOR_REVEAL_MS_PORTRAIT : COLOR_REVEAL_MS
     advanceTimerRef.current = window.setTimeout(() => {
       const nextIndex = currentIndexRef.current + 1
       if (nextIndex < imagesRef.current.length) {
@@ -207,7 +251,7 @@ export default function ColorScanner() {
       } else {
         startClustering()
       }
-    }, COLOR_REVEAL_MS)
+    }, revealPause)
   }, [startClustering])
 
   // スキャン開始（最初から）
@@ -263,17 +307,31 @@ export default function ColorScanner() {
   const revealedPalette = fullPalette.slice(0, revealedCount)
   // スキャン完了後（クラスタリング・結果表示）は結果スライドへ遷移する
   const showResults = phase === 'clustering' || phase === 'done'
+  const isPortrait = orientation === 'portrait'
 
   const openFileDialog = () => fileInputRef.current?.click()
 
+  // 録画の開始/停止（停止時にwebmがダウンロードされる）
+  const toggleRecording = async () => {
+    if (isRecording) {
+      stopRecording()
+      return
+    }
+    try {
+      // スライド枠（frame）の範囲だけを録画する
+      await startRecording(() => setIsRecording(false), frameRef.current)
+      setIsRecording(true)
+    } catch {
+      // ユーザーが共有をキャンセルした等
+      setIsRecording(false)
+    }
+  }
+
   return (
-    <div style={styles.page}>
+    <div style={{ ...styles.page, ...(isPortrait ? styles.pagePortrait : null) }}>
       {!isCleanMode && (
         <div style={styles.header}>
-          <h1 style={styles.title}>色スキャナー</h1>
-          <p style={styles.subtitle}>
-            画像を入れてスキャンし、色を集めてテーマパレットを作ります
-          </p>
+          <h1 style={{ ...styles.title, ...(isPortrait ? styles.titlePortrait : null) }}>Color Scanner</h1>
         </div>
       )}
 
@@ -298,15 +356,26 @@ export default function ColorScanner() {
           </span>
         </button>
       ) : (
-        <div style={styles.frame}>
+        <div ref={frameRef} style={{ ...styles.frame, ...(isPortrait ? styles.framePortrait : styles.frameLandscape) }}>
           {/* スライドA: スキャン中（画像読み取り＋集めた色） */}
           <div
             style={{
               ...styles.slide,
+              // 縦長は下と右にSNSのUIが被るので、その分を余白で避ける
+              padding: isPortrait ? '120px 16px 120px' : 40,
               ...(showResults ? styles.slideHiddenLeft : styles.slideActive),
             }}
           >
-            <div style={styles.scanSlide}>
+            <div
+              style={{
+                ...styles.scanSlide,
+                flexDirection: isPortrait ? 'column' : 'row',
+                gap: isPortrait ? 24 : 40,
+                // 縦長は上揃え＋高さ固定にして、集めた色が増えても画像が動かないように
+                justifyContent: isPortrait ? 'flex-start' : 'center',
+                height: isPortrait ? '100%' : 'auto',
+              }}
+            >
               <div style={{ ...styles.stageWrap, width: currentImage?.displayWidth || DISPLAY_MAX_WIDTH }}>
                 {currentImage && (
                   <ScannerStage
@@ -336,11 +405,21 @@ export default function ColorScanner() {
           <div
             style={{
               ...styles.slide,
+              // 縦長は下と右にSNSのUIが被るので、その分を余白で避ける
+              padding: isPortrait ? '120px 16px 120px' : 40,
               ...(showResults ? styles.slideActive : styles.slideHiddenRight),
             }}
           >
-            <div style={styles.resultSlide}>
-              {/* 左: スキャンした全画像 */}
+            {/* 縦長はパレットを上に（column-reverseで画像が下）・上詰め */}
+            <div
+              style={{
+                ...styles.resultSlide,
+                flexDirection: isPortrait ? 'column-reverse' : 'row',
+                justifyContent: isPortrait ? 'flex-end' : 'center',
+                gap: isPortrait ? 48 : 100,
+              }}
+            >
+              {/* 左（縦長では下）: スキャンした全画像 */}
               <div style={styles.allImagesGrid}>
                 {images.map((image) => (
                   <div
@@ -350,12 +429,13 @@ export default function ColorScanner() {
                 ))}
               </div>
 
-              {/* 右: テーマパレット */}
+              {/* 右（縦長では上）: テーマパレット */}
               <PalettePanel
                 spectrum={spectrum}
                 isClustering={phase === 'clustering'}
                 revealedPalette={revealedPalette}
                 paletteSize={paletteSize}
+                isPortrait={isPortrait}
               />
             </div>
           </div>
@@ -415,9 +495,6 @@ export default function ColorScanner() {
             </>
           )}
           {phase === 'scanning' && <span style={styles.scanningText}>スキャン中…</span>}
-          {phase === 'clustering' && (
-            <span style={styles.scanningText}>パレットを生成中…</span>
-          )}
           {phase === 'done' && (
             <>
               <button type="button" onClick={startScan} style={styles.primaryButton}>
@@ -433,6 +510,22 @@ export default function ColorScanner() {
 
       {!isCleanMode && (
         <div style={styles.cornerToggles}>
+          <button
+            type="button"
+            onClick={toggleRecording}
+            style={{ ...styles.cornerButton, ...(isRecording ? styles.recordingButton : null) }}
+            title="画面を音声つきで録画（停止でwebmをダウンロード）"
+          >
+            {isRecording ? '■ 録画停止' : '● 録画'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setOrientation((previous) => (previous === 'portrait' ? 'landscape' : 'portrait'))}
+            style={styles.cornerButton}
+            title="動画の向きを切り替え（横長16:9 / 縦長9:16）"
+          >
+            {isPortrait ? '縦長 9:16' : '横長 16:9'}
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -478,6 +571,11 @@ const styles = {
     gap: 24,
     padding: '32px 32px 80px',
   },
+  pagePortrait: {
+    // 縦長（スマホ）は上のスペースを小さく
+    gap: 10,
+    padding: '10px 12px 24px',
+  },
   header: {
     textAlign: 'center',
   },
@@ -487,21 +585,36 @@ const styles = {
     fontWeight: 700,
     letterSpacing: '0.02em',
   },
+  titlePortrait: {
+    fontSize: 18,
+  },
   subtitle: {
     margin: '8px 0 0',
     fontSize: 14,
     color: 'var(--color-text-secondary)',
   },
   frame: {
-    // YouTube長尺と同じ16:9のフレーム。録画はこの枠を撮る想定。
+    // ガラス調の半透明フレーム。向きで縦横比が変わる。
     position: 'relative',
     width: '100%',
-    maxWidth: 1280,
-    aspectRatio: '16 / 9',
-    borderRadius: 24,
+    borderRadius: 32,
     overflow: 'hidden',
     background: 'var(--color-surface)',
-    boxShadow: '0 12px 40px var(--color-shadow)',
+    backdropFilter: 'blur(24px)',
+    WebkitBackdropFilter: 'blur(24px)',
+    border: '1px solid var(--glass-border)',
+    boxShadow: '0 20px 60px var(--color-shadow)',
+  },
+  frameLandscape: {
+    // 長尺（16:9）
+    maxWidth: 1280,
+    aspectRatio: '16 / 9',
+  },
+  framePortrait: {
+    // ショート（9:16）。縦長は高さ基準で収める
+    maxWidth: 'min(430px, 90vw)',
+    aspectRatio: '9 / 16',
+    maxHeight: 'calc(100vh - 120px)',
   },
   slide: {
     // 各スライドはフレーム全面に重ね、遷移はopacityとスライドで行う
@@ -536,18 +649,14 @@ const styles = {
   },
   resultSlide: {
     display: 'flex',
-    gap: 40,
     alignItems: 'center',
-    justifyContent: 'center',
     width: '100%',
     height: '100%',
   },
   allImagesGrid: {
-    // 左1/4: スキャンした全画像をグリッドで並べる
-    flex: '1 1 0',
-    minWidth: 0,
+    // 左: スキャンした全画像をグリッドで（内容サイズ・4列固定）
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(64px, 1fr))',
+    gridTemplateColumns: 'repeat(4, 64px)',
     gap: 6,
     alignContent: 'center',
     maxHeight: '100%',
@@ -560,11 +669,12 @@ const styles = {
     boxShadow: '0 2px 8px var(--color-shadow)',
   },
   stageWrap: {
-    // 画像幅に揃えて、進捗バーやサムネイルが画像とぴったり並ぶようにする
+    // 画像幅に揃える。縦長フレームでは枠に収まるよう縮む
     display: 'flex',
     flexDirection: 'column',
     gap: 16,
     alignItems: 'center',
+    maxWidth: '100%',
   },
   dropZone: {
     width: DISPLAY_MAX_WIDTH,
@@ -574,14 +684,16 @@ const styles = {
     alignItems: 'center',
     justifyContent: 'center',
     gap: 12,
-    border: '2px dashed var(--color-border)',
-    borderRadius: 20,
+    border: '2px dashed var(--color-accent)',
+    borderRadius: 28,
     background: 'var(--color-surface)',
+    backdropFilter: 'blur(24px)',
+    WebkitBackdropFilter: 'blur(24px)',
     color: 'var(--color-text-secondary)',
     cursor: 'pointer',
     transition: 'border-color 0.2s, background 0.2s, transform 0.2s',
     font: 'inherit',
-    boxShadow: '0 12px 40px var(--color-shadow)',
+    boxShadow: '0 20px 60px var(--color-shadow)',
     padding: 24,
     textAlign: 'center',
   },
@@ -671,15 +783,15 @@ const styles = {
     minWidth: 32,
   },
   primaryButton: {
-    padding: '12px 32px',
+    padding: '12px 34px',
     fontSize: 15,
-    fontWeight: 600,
+    fontWeight: 700,
     color: '#ffffff',
-    background: 'var(--color-accent)',
-    border: 'none',
+    background: 'linear-gradient(135deg, #8ad6ec, #5fc2dd)',
+    border: '1px solid rgba(255, 255, 255, 0.6)',
     borderRadius: 999,
     cursor: 'pointer',
-    boxShadow: '0 6px 20px var(--color-shadow)',
+    boxShadow: '0 8px 22px rgba(95, 194, 221, 0.4)',
     font: 'inherit',
   },
   secondaryButton: {
@@ -687,8 +799,10 @@ const styles = {
     fontSize: 15,
     fontWeight: 600,
     color: 'var(--color-text)',
-    background: 'var(--color-background-secondary)',
-    border: 'none',
+    background: 'var(--color-surface)',
+    backdropFilter: 'blur(12px)',
+    WebkitBackdropFilter: 'blur(12px)',
+    border: '1px solid var(--glass-border)',
     borderRadius: 999,
     cursor: 'pointer',
     font: 'inherit',
@@ -708,11 +822,19 @@ const styles = {
     padding: '6px 14px',
     fontSize: 12,
     color: 'var(--color-text-secondary)',
-    background: 'var(--color-background-secondary)',
-    border: '1px solid var(--color-border)',
+    background: 'var(--color-surface)',
+    backdropFilter: 'blur(12px)',
+    WebkitBackdropFilter: 'blur(12px)',
+    border: '1px solid var(--glass-border)',
     borderRadius: 999,
     cursor: 'pointer',
-    opacity: 0.7,
+    opacity: 0.85,
     font: 'inherit',
+  },
+  recordingButton: {
+    color: '#ffffff',
+    background: '#e24b4a',
+    border: '1px solid rgba(255,255,255,0.6)',
+    opacity: 1,
   },
 }

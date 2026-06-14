@@ -20,35 +20,41 @@ function randomBetween(min, max) {
   return min + Math.random() * (max - min)
 }
 
-// RGBを粗いビン（各チャンネル32段階）に量子化したキーを返す。
-// 同系色をまとめて「最も多い実在の色」を数えるために使う。
+// RGBを粗いビン（各チャンネル32段階）に量子化したキー。同系色をまとめて数える。
 function quantizeBinKey(red, green, blue) {
   return ((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3)
 }
 
-// カテゴリ集計から「最も多いビン（≒最頻の実在色）」のRGBを返す。
-// 平均ではなく実際に多い色を採用するので、写真に存在する色になる。
-function modeColorRgb(stat) {
-  let bestBin = null
-  let bestCount = -1
+// 代表色を返す。狙いは「平均（≒写真全体の色）に最も近い“実在の色”」。
+// 平均そのものは存在しない中間色になりうるので、平均に一番近い実在ビンの色を採用する。
+function representativeColorRgb(stat) {
+  if (!stat || stat.count === 0) return [0, 0, 0]
+  const averageRed = stat.sumRed / stat.count
+  const averageGreen = stat.sumGreen / stat.count
+  const averageBlue = stat.sumBlue / stat.count
+
+  let bestColor = [Math.round(averageRed), Math.round(averageGreen), Math.round(averageBlue)]
+  let bestDistance = Infinity
   for (const binKey in stat.bins) {
     const bin = stat.bins[binKey]
-    if (bin.count > bestCount) {
-      bestCount = bin.count
-      bestBin = bin
+    const red = bin.sumRed / bin.count
+    const green = bin.sumGreen / bin.count
+    const blue = bin.sumBlue / bin.count
+    const distance =
+      (red - averageRed) * (red - averageRed) +
+      (green - averageGreen) * (green - averageGreen) +
+      (blue - averageBlue) * (blue - averageBlue)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      bestColor = [Math.round(red), Math.round(green), Math.round(blue)]
     }
   }
-  if (!bestBin) return [0, 0, 0]
-  return [
-    Math.round(bestBin.sumRed / bestBin.count),
-    Math.round(bestBin.sumGreen / bestBin.count),
-    Math.round(bestBin.sumBlue / bestBin.count),
-  ]
+  return bestColor
 }
 
-// 最頻色をCSS文字列で返す
-function modeColorOf(stat) {
-  const [red, green, blue] = modeColorRgb(stat)
+// 代表色をCSS文字列で返す
+function representativeColorOf(stat) {
+  const [red, green, blue] = representativeColorRgb(stat)
   return `rgb(${red}, ${green}, ${blue})`
 }
 
@@ -130,11 +136,14 @@ export default function ScannerStage({
 
         let stat = categories[colorKey]
         if (!stat) {
-          stat = { count: 0, bins: {} }
+          stat = { count: 0, sumRed: 0, sumGreen: 0, sumBlue: 0, bins: {} }
           categories[colorKey] = stat
         }
         stat.count += 1
-        // 同系色のビンごとに集計しておく（最頻色を出すため）
+        stat.sumRed += red
+        stat.sumGreen += green
+        stat.sumBlue += blue
+        // ビンごとにも集計（平均に近い「実在の色」を選ぶため）
         const binKey = quantizeBinKey(red, green, blue)
         let bin = stat.bins[binKey]
         if (!bin) {
@@ -204,17 +213,15 @@ export default function ScannerStage({
       context.fillRect(scanX - 3, imageTop, 6, imageRect.height)
     }
 
+    // 玉はフラットに塗る（Canvasのぼかし影は重いので使わない）
     const balls = ballsRef.current
     for (let ballIndex = 0; ballIndex < balls.length; ballIndex += 1) {
       const ball = balls[ballIndex]
       context.beginPath()
       context.arc(ball.x, ball.y, ball.size / 2, 0, Math.PI * 2)
       context.fillStyle = ball.color
-      context.shadowColor = ball.color
-      context.shadowBlur = 6
       context.fill()
     }
-    context.shadowBlur = 0
   }, [])
 
   // 1フレーム分の更新
@@ -253,15 +260,18 @@ export default function ScannerStage({
       const column = columnsRef.current[columnIndex]
       if (!column) continue
 
-      // この列のカテゴリ集計（個数＋ビン別の色）を全体に反映する
+      // この列のカテゴリ集計（個数＋RGB合計＋ビン）を全体に反映する
       for (const colorKey in column.categories) {
         const source = column.categories[colorKey]
         let target = statsRef.current[colorKey]
         if (!target) {
-          target = { count: 0, bins: {} }
+          target = { count: 0, sumRed: 0, sumGreen: 0, sumBlue: 0, bins: {} }
           statsRef.current[colorKey] = target
         }
         target.count += source.count
+        target.sumRed += source.sumRed
+        target.sumGreen += source.sumGreen
+        target.sumBlue += source.sumBlue
         for (const binKey in source.bins) {
           const sourceBin = source.bins[binKey]
           let targetBin = target.bins[binKey]
@@ -303,7 +313,7 @@ export default function ScannerStage({
       const snapshot = {}
       for (const colorKey in statsRef.current) {
         const stat = statsRef.current[colorKey]
-        snapshot[colorKey] = { count: stat.count, color: modeColorOf(stat) }
+        snapshot[colorKey] = { count: stat.count, color: representativeColorOf(stat) }
       }
       setColorStats(snapshot)
     }
@@ -336,8 +346,13 @@ export default function ScannerStage({
     }
     ballsRef.current = remainingBalls
 
-    // 玉がメーターに入ったフレームで「ぽこ」音を鳴らす（間引きして鳴りすぎを防ぐ）
-    if (ballLandedThisFrame && timestamp - lastPopTimeRef.current >= POP_MIN_INTERVAL_MS) {
+    // 玉がメーターに入ったフレームで「ぽこ」音を鳴らす（間引きして鳴りすぎを防ぐ）。
+    // スキャン完了後（画像の間）は玉が落ち切るまで無音にして、音が鳴り続けないようにする。
+    if (
+      ballLandedThisFrame &&
+      scanProgress < 1 &&
+      timestamp - lastPopTimeRef.current >= POP_MIN_INTERVAL_MS
+    ) {
       lastPopTimeRef.current = timestamp
       playPop()
     }
@@ -363,11 +378,11 @@ export default function ScannerStage({
         : COLOR_DEFINITIONS.filter((definition) => stats[definition.key]?.count > 0).map(
             (definition) => {
               const stat = stats[definition.key]
-              // 平均ではなく最頻色（実在する色）を代表色にする
-              const [modeRed, modeGreen, modeBlue] = modeColorRgb(stat)
-              const { hue, lightness } = rgbToHsl(modeRed, modeGreen, modeBlue)
+              // 平均に最も近い「実在の色」を代表色にする
+              const [repRed, repGreen, repBlue] = representativeColorRgb(stat)
+              const { hue, lightness } = rgbToHsl(repRed, repGreen, repBlue)
               return {
-                color: `rgb(${modeRed}, ${modeGreen}, ${modeBlue})`,
+                color: `rgb(${repRed}, ${repGreen}, ${repBlue})`,
                 widthPercent: (stat.count / totalCount) * 100,
                 key: definition.key,
                 hue,
@@ -405,25 +420,22 @@ export default function ScannerStage({
   }, [scanId, imageElement, buildColumnData, tick])
 
   const totalCount = Object.values(colorStats).reduce((sum, stat) => sum + stat.count, 0)
-  const meterWidth = displaySize.width || 480
+  // 画像のアスペクト比（枠幅に合わせて高さを決める）
+  const imageAspect = `${displaySize.width || 1} / ${displaySize.height || 1}`
+  // 画像の最大幅（横長では実寸まで、縦長フレームでは枠に追従）
+  const maxImageWidth = displaySize.width || 480
 
   return (
     <div ref={cardRef} style={styles.stage}>
-      <div style={styles.imageBlock}>
+      <div style={{ ...styles.imageBlock, maxWidth: maxImageWidth }}>
         {/* 色抽出中、画像の名前を画像の上に大きく表示 */}
         {imageName && <div style={styles.nameTitle}>{imageName}</div>}
-        <div
-          style={{
-            ...styles.imageArea,
-            width: displaySize.width,
-            height: displaySize.height,
-          }}
-        >
+        <div style={{ ...styles.imageArea, aspectRatio: imageAspect }}>
           <img ref={imageRef} src={imageUrl} alt="スキャン対象" style={styles.image} />
         </div>
       </div>
 
-      <div ref={meterRef} style={{ ...styles.meter, width: meterWidth }}>
+      <div ref={meterRef} style={{ ...styles.meter, maxWidth: maxImageWidth }}>
         {/* 1つ目の玉が着地するまでメーターは空（背景のみ） */}
         {hasBallLanded && COLOR_DEFINITIONS.map((definition) => {
           const stat = colorStats[definition.key]
@@ -450,6 +462,7 @@ export default function ScannerStage({
 const styles = {
   stage: {
     position: 'relative',
+    width: '100%',
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
@@ -458,6 +471,7 @@ const styles = {
   },
   imageArea: {
     position: 'relative',
+    width: '100%',
     borderRadius: 20,
     overflow: 'hidden',
     boxShadow: '0 4px 16px var(--color-shadow)',
@@ -469,6 +483,7 @@ const styles = {
     objectFit: 'cover',
   },
   imageBlock: {
+    width: '100%',
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
@@ -482,13 +497,17 @@ const styles = {
     textAlign: 'center',
   },
   meter: {
+    width: '100%',
     display: 'flex',
     height: 28,
     borderRadius: 999,
     overflow: 'hidden',
-    background: 'var(--color-background-secondary)',
-    // 何も入っていなくても位置がわかるよう、薄い白の枠
-    border: '1px solid rgba(255, 255, 255, 0.35)',
+    background: 'rgba(255, 255, 255, 0.45)',
+    backdropFilter: 'blur(8px)',
+    WebkitBackdropFilter: 'blur(8px)',
+    // 何も入っていなくても位置がわかるよう、ソフトな枠
+    border: '1px solid var(--color-border)',
+    boxShadow: 'inset 0 1px 3px var(--color-shadow)',
   },
   overlay: {
     position: 'absolute',
