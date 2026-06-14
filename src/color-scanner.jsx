@@ -3,6 +3,21 @@ import ScannerStage from './scanner-stage.jsx'
 import CollectedMeters from './collected-meters.jsx'
 import PalettePanel from './palette-panel.jsx'
 import { clusterColors } from './color-clustering.js'
+import { resumeAudio, setMuted } from './sound.js'
+
+// k-meansに渡すサンプル点の上限。画像が増えても処理時間が膨らまないよう間引く。
+const MAX_CLUSTER_SAMPLES = 4000
+
+// Lab点群を上限数まで等間隔で間引く（再現性のためストライド）
+function subsampleLab(points, maxPoints) {
+  if (points.length <= maxPoints) return points
+  const stride = Math.ceil(points.length / maxPoints)
+  const result = []
+  for (let index = 0; index < points.length; index += stride) {
+    result.push(points[index])
+  }
+  return result
+}
 
 // 無彩色（色相を持たない）カテゴリ
 const NEUTRAL_KEYS = new Set(['white', 'gray', 'black'])
@@ -35,7 +50,7 @@ const SCAN_DURATION_MS = 4000
 // 画像を1枚スキャンしたあと、集めた色を見せてから次へ進むまでの間
 const COLOR_REVEAL_MS = 2000
 // テーマパレットを1色ずつ確定する間隔
-const PALETTE_REVEAL_MS = 500
+const PALETTE_REVEAL_MS = 250
 // 表示画像の最大サイズ（16:9フレーム内に収まる大きさ）
 const DISPLAY_MAX_WIDTH = 620
 const DISPLAY_MAX_HEIGHT = 380
@@ -59,6 +74,8 @@ function loadImageFromFile(file) {
       resolve({
         url: objectUrl,
         element,
+        // ファイル名から拡張子を除いた名前（色抽出中に表示する）
+        name: file.name.replace(/\.[^/.]+$/, ''),
         displayWidth: Math.round(element.naturalWidth * displayScale),
         displayHeight: Math.round(element.naturalHeight * displayScale),
       })
@@ -77,16 +94,17 @@ export default function ColorScanner() {
   const [fullPalette, setFullPalette] = useState([])
   const [spectrum, setSpectrum] = useState([])
   const [revealedCount, setRevealedCount] = useState(0)
-  const [paletteSize, setPaletteSize] = useState(5)
+  const [paletteSize, setPaletteSize] = useState(10)
   const [isDragging, setIsDragging] = useState(false)
   const [isCleanMode, setIsCleanMode] = useState(false)
+  const [isSoundOn, setIsSoundOn] = useState(true)
 
   const fileInputRef = useRef(null)
   const imagesRef = useRef([])
   const currentIndexRef = useRef(0)
   const collectedRef = useRef([])
   const sampleLabRef = useRef([])
-  const paletteSizeRef = useRef(5)
+  const paletteSizeRef = useRef(10)
   const advanceTimerRef = useRef(0)
   const revealTimerRef = useRef(0)
 
@@ -143,21 +161,28 @@ export default function ColorScanner() {
     setPhase('clustering')
     // 整理前の帯は「集めた色」に出ている色だけで作る
     setSpectrum(buildSpectrumFromMeters(collectedRef.current))
-    const palette = clusterColors(sampleLabRef.current, paletteSizeRef.current)
-    setFullPalette(palette)
+    setFullPalette([])
     setRevealedCount(0)
 
-    let revealed = 0
-    const revealNext = () => {
-      revealed += 1
-      setRevealedCount(revealed)
-      if (revealed < palette.length) {
-        revealTimerRef.current = window.setTimeout(revealNext, PALETTE_REVEAL_MS)
-      } else {
-        setPhase('done')
+    // 重いk-meansは遷移アニメをブロックしないよう、遷移が始まってから実行する。
+    // サンプルは上限まで間引いてあるので、画像が多くても処理時間は一定。
+    revealTimerRef.current = window.setTimeout(() => {
+      const samples = subsampleLab(sampleLabRef.current, MAX_CLUSTER_SAMPLES)
+      const palette = clusterColors(samples, paletteSizeRef.current)
+      setFullPalette(palette)
+
+      let revealed = 0
+      const revealNext = () => {
+        revealed += 1
+        setRevealedCount(revealed)
+        if (revealed < palette.length) {
+          revealTimerRef.current = window.setTimeout(revealNext, PALETTE_REVEAL_MS)
+        } else {
+          setPhase('done')
+        }
       }
-    }
-    revealTimerRef.current = window.setTimeout(revealNext, PALETTE_REVEAL_MS)
+      revealTimerRef.current = window.setTimeout(revealNext, PALETTE_REVEAL_MS)
+    }, 100)
   }, [])
 
   // 1枚のスキャンが完了したときに呼ばれる
@@ -188,6 +213,8 @@ export default function ColorScanner() {
   // スキャン開始（最初から）
   const startScan = useCallback(() => {
     if (images.length === 0) return
+    // ユーザー操作のタイミングで音を出せる状態にする
+    resumeAudio()
     clearTimers()
     collectedRef.current = []
     sampleLabRef.current = []
@@ -212,6 +239,13 @@ export default function ColorScanner() {
     const handleKeyDown = (event) => {
       if (event.key === 'c' || event.key === 'C') {
         setIsCleanMode((previous) => !previous)
+        return
+      }
+      if (event.key === 'm' || event.key === 'M') {
+        setIsSoundOn((previous) => {
+          setMuted(previous)
+          return !previous
+        })
         return
       }
       if (event.key === ' ' && (phase === 'ready' || phase === 'done')) {
@@ -278,6 +312,7 @@ export default function ColorScanner() {
                   <ScannerStage
                     imageElement={currentImage.element}
                     imageUrl={currentImage.url}
+                    imageName={currentImage.name}
                     displaySize={{
                       width: currentImage.displayWidth,
                       height: currentImage.displayHeight,
@@ -397,14 +432,27 @@ export default function ColorScanner() {
       )}
 
       {!isCleanMode && (
-        <button
-          type="button"
-          onClick={() => setIsCleanMode(true)}
-          style={styles.cleanToggle}
-          title="説明やボタンを隠して録画向けの表示にします（Cキー）"
-        >
-          クリーン表示 (C)
-        </button>
+        <div style={styles.cornerToggles}>
+          <button
+            type="button"
+            onClick={() => {
+              setMuted(isSoundOn)
+              setIsSoundOn((previous) => !previous)
+            }}
+            style={styles.cornerButton}
+            title="ぽこぽこ音のオン/オフ（Mキー）"
+          >
+            {isSoundOn ? '🔊 音 ON (M)' : '🔇 音 OFF (M)'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsCleanMode(true)}
+            style={styles.cornerButton}
+            title="説明やボタンを隠して録画向けの表示にします（Cキー）"
+          >
+            クリーン表示 (C)
+          </button>
+        </div>
       )}
 
       <input
@@ -649,10 +697,14 @@ const styles = {
     fontSize: 15,
     color: 'var(--color-text-secondary)',
   },
-  cleanToggle: {
+  cornerToggles: {
     position: 'fixed',
     right: 16,
     bottom: 16,
+    display: 'flex',
+    gap: 8,
+  },
+  cornerButton: {
     padding: '6px 14px',
     fontSize: 12,
     color: 'var(--color-text-secondary)',

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { COLOR_DEFINITIONS, classifyColor, rgbToHsl } from './color-classifier.js'
 import { rgbToLab } from './color-clustering.js'
+import { playPop } from './sound.js'
+
+// ポップ音を鳴らす最小間隔（ミリ秒）。鳴りすぎてうるさくならないよう間引く。
+const POP_MIN_INTERVAL_MS = 70
 
 // Canvas処理用の最大サイズ
 const PROCESS_MAX_SIZE = 300
@@ -54,6 +58,7 @@ function modeColorOf(stat) {
 export default function ScannerStage({
   imageElement,
   imageUrl,
+  imageName,
   displaySize,
   scanId,
   scanDurationMs,
@@ -61,6 +66,8 @@ export default function ScannerStage({
 }) {
   // 表示用の集計（キー → { count, color }）。colorは平均ではなく最頻色（実在色）。
   const [colorStats, setColorStats] = useState({})
+  // 1つ目の玉がメーターに着地したか。着地するまでメーターは空にしておく。
+  const [hasBallLanded, setHasBallLanded] = useState(false)
 
   const cardRef = useRef(null)
   const imageRef = useRef(null)
@@ -76,6 +83,8 @@ export default function ScannerStage({
   const lastProcessedColumnRef = useRef(-1)
   const scanStartTimeRef = useRef(0)
   const lastTimestampRef = useRef(0)
+  const lastPopTimeRef = useRef(0)
+  const hasBallLandedRef = useRef(false)
   const finalizedRef = useRef(false)
   const onCompleteRef = useRef(onComplete)
   onCompleteRef.current = onComplete
@@ -237,6 +246,7 @@ export default function ScannerStage({
     const meterTop = meterRect.top - cardRect.top
 
     let countsChanged = false
+    let ballLandedThisFrame = false
     while (lastProcessedColumnRef.current < targetColumn - 1) {
       lastProcessedColumnRef.current += 1
       const columnIndex = lastProcessedColumnRef.current
@@ -319,9 +329,24 @@ export default function ScannerStage({
         easedProgress * easedProgress * meterHeadY
       if (ball.progress < 1) {
         remainingBalls.push(ball)
+      } else {
+        // 玉がメーターに着地した
+        ballLandedThisFrame = true
       }
     }
     ballsRef.current = remainingBalls
+
+    // 玉がメーターに入ったフレームで「ぽこ」音を鳴らす（間引きして鳴りすぎを防ぐ）
+    if (ballLandedThisFrame && timestamp - lastPopTimeRef.current >= POP_MIN_INTERVAL_MS) {
+      lastPopTimeRef.current = timestamp
+      playPop()
+    }
+
+    // 1つ目の玉が着地したらメーターを出し始める
+    if (ballLandedThisFrame && !hasBallLandedRef.current) {
+      hasBallLandedRef.current = true
+      setHasBallLanded(true)
+    }
 
     renderOverlay(scanProgress)
 
@@ -370,8 +395,11 @@ export default function ScannerStage({
     statsRef.current = {}
     lastProcessedColumnRef.current = -1
     scanStartTimeRef.current = 0
+    lastPopTimeRef.current = 0
+    hasBallLandedRef.current = false
     finalizedRef.current = false
     setColorStats({})
+    setHasBallLanded(false)
     animationFrameRef.current = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(animationFrameRef.current)
   }, [scanId, imageElement, buildColumnData, tick])
@@ -381,18 +409,23 @@ export default function ScannerStage({
 
   return (
     <div ref={cardRef} style={styles.stage}>
-      <div
-        style={{
-          ...styles.imageArea,
-          width: displaySize.width,
-          height: displaySize.height,
-        }}
-      >
-        <img ref={imageRef} src={imageUrl} alt="スキャン対象" style={styles.image} />
+      <div style={styles.imageBlock}>
+        {/* 色抽出中、画像の名前を画像の上に大きく表示 */}
+        {imageName && <div style={styles.nameTitle}>{imageName}</div>}
+        <div
+          style={{
+            ...styles.imageArea,
+            width: displaySize.width,
+            height: displaySize.height,
+          }}
+        >
+          <img ref={imageRef} src={imageUrl} alt="スキャン対象" style={styles.image} />
+        </div>
       </div>
 
       <div ref={meterRef} style={{ ...styles.meter, width: meterWidth }}>
-        {COLOR_DEFINITIONS.map((definition) => {
+        {/* 1つ目の玉が着地するまでメーターは空（背景のみ） */}
+        {hasBallLanded && COLOR_DEFINITIONS.map((definition) => {
           const stat = colorStats[definition.key]
           if (!stat || stat.count === 0 || totalCount === 0) return null
           const widthPercent = (stat.count / totalCount) * 100
@@ -420,7 +453,8 @@ const styles = {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
-    gap: 16,
+    // 写真とメーターの距離（玉が飛ぶ距離）
+    gap: 56,
   },
   imageArea: {
     position: 'relative',
@@ -434,12 +468,27 @@ const styles = {
     height: '100%',
     objectFit: 'cover',
   },
+  imageBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: 14,
+  },
+  nameTitle: {
+    fontSize: 30,
+    fontWeight: 700,
+    color: 'var(--color-text)',
+    letterSpacing: '0.02em',
+    textAlign: 'center',
+  },
   meter: {
     display: 'flex',
     height: 28,
     borderRadius: 999,
     overflow: 'hidden',
     background: 'var(--color-background-secondary)',
+    // 何も入っていなくても位置がわかるよう、薄い白の枠
+    border: '1px solid rgba(255, 255, 255, 0.35)',
   },
   overlay: {
     position: 'absolute',

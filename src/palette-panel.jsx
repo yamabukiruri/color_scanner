@@ -118,12 +118,12 @@ const styles = {
     animation: 'popIn 0.5s ease-out',
   },
   paletteList: {
-    // 色を横並び。カラーコードは各色の下。
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: 28,
+    // 色を5個ずつ2行に並べる。カラーコードは各色の下。
+    display: 'grid',
+    gridTemplateColumns: 'repeat(5, auto)',
+    columnGap: 28,
+    rowGap: 22,
     justifyContent: 'center',
-    alignItems: 'flex-start',
   },
   swatchButton: {
     display: 'flex',
