@@ -36,3 +36,7 @@ npm run preview  # ビルドのプレビュー
 | `src/palette-panel.jsx` | 結果スライド（集めた全色＋テーマパレット） |
 | `src/color-clustering.js` | Lab変換・k-means++ |
 | `src/color-classifier.js` | 11色分類（HSLベース） |
+
+## 制作時期
+
+2026年6月
